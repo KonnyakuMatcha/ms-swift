@@ -293,6 +293,15 @@ class Qwen3_5Loader(Qwen3VLLoader):
         # though the loader inherits from Qwen3VLLoader.
         return Qwen2VLLoader.model_arch.fget(self)
 
+    def process_model(self, model):
+        model = super().process_model(model)
+        from ._qwen_linear_attn_packing import (patch_qwen_packed_linear_attention_and_ple,
+                                                register_qwen_vision_packing_kwargs_hook)
+
+        patch_qwen_packed_linear_attention_and_ple()
+        register_qwen_vision_packing_kwargs_hook(model)
+        return model
+
 
 @register_model
 class OvisOcr2Loader(Qwen3_5Loader):
@@ -381,8 +390,12 @@ class Qwen4ExpLoader(Qwen3VLLoader):
     def process_model(self, model):
         model = super().process_model(model)
         from ._qwen4_exp import _patch_qwen4_exp_ple_input_ids
+        from ._qwen_linear_attn_packing import (patch_qwen_packed_linear_attention_and_ple,
+                                                register_qwen_vision_packing_kwargs_hook)
 
         _disable_cudnn_sdpa_for_head_dim_256(model.config)
+        patch_qwen_packed_linear_attention_and_ple()
+        register_qwen_vision_packing_kwargs_hook(model)
         _patch_qwen4_exp_ple_input_ids(model)
         return model
 

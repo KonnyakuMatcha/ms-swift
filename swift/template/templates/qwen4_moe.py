@@ -58,6 +58,49 @@ def normalize_arguments(arguments: Any) -> List[tuple]:
     raise ValueError(f'unsupported arguments type: {type(arguments)}')
 
 
+def _split_inline_think_content(content: Any, think_open: str = THINK_O, think_close: str = THINK_C):
+    """Extract leading `<think>...</think>` from string or OpenAI/MLLM part-list content."""
+    if isinstance(content, str):
+        stripped = content.lstrip()
+        if stripped.startswith(think_open) and think_close in stripped:
+            prefix, _, rest = stripped.partition(think_close)
+            return prefix[len(think_open):], rest.lstrip('\n')
+        return None, content
+    if isinstance(content, list) and not (content and isinstance(content[0], int)):
+        for idx, item in enumerate(content):
+            if isinstance(item, str):
+                if not item.strip():
+                    continue
+                if item.strip() in MEDIA_TAGS:
+                    break
+                stripped = item.lstrip()
+                if stripped.startswith(think_open) and think_close in stripped:
+                    prefix, _, rest = stripped.partition(think_close)
+                    rem = rest.lstrip('\n')
+                    tail = list(content[idx + 1:])
+                    return prefix[len(think_open):], ([rem] + tail if rem else tail)
+                break
+            if isinstance(item, dict) and item.get('type') in (None, 'text'):
+                txt = item.get('text', '')
+                if not isinstance(txt, str):
+                    break
+                if not txt.strip():
+                    continue
+                stripped = txt.lstrip()
+                if stripped.startswith(think_open) and think_close in stripped:
+                    prefix, _, rest = stripped.partition(think_close)
+                    rem = rest.lstrip('\n')
+                    tail = list(content[idx + 1:])
+                    if rem:
+                        updated = dict(item)
+                        updated['text'] = rem
+                        return prefix[len(think_open):], [updated] + tail
+                    return prefix[len(think_open):], tail
+                break
+            break
+    return None, content
+
+
 def format_tool_call_body(name: str, arguments: Any) -> str:
     """Render the XML-ish tool-call body (data, not control tokens)."""
     body = ['<function=', name, '>\n']
@@ -254,10 +297,10 @@ class Qwen4MoeTemplate(Qwen3_8Template):
             reasoning = message.get('reasoning_content')
             if reasoning is None:
                 reasoning = message.get('reasoning')
-            if (reasoning is None and isinstance(content, str) and content.startswith(THINK_O) and THINK_C in content):
-                prefix, _, content = content.partition(THINK_C)
-                reasoning = prefix[len(THINK_O):]
-                content = content.lstrip('\n')
+            if reasoning is None:
+                extracted_reasoning, content = _split_inline_think_content(content)
+                if extracted_reasoning is not None:
+                    reasoning = extracted_reasoning
             reasoning_text = self._reasoning_text(reasoning).strip()
             if is_history and not preserve_thinking:
                 reasoning_text = ''

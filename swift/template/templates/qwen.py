@@ -751,16 +751,16 @@ class Qwen3_8Template(Qwen3_5Template):
         return reasoning_instructions
 
     def _jinja_encode(self, inputs: StdTemplateInputs):
+        from .qwen4_moe import _split_inline_think_content
+
         for message in inputs.messages:
-            content = message.get('content')
-            if (message.get('role') != 'assistant' or not isinstance(content, str)
-                    or message.get('reasoning_content') is not None):
+            if message.get('role') != 'assistant' or message.get('reasoning_content') is not None:
                 continue
-            if not content.startswith('<think>') or '</think>' not in content:
+            reasoning, rest = _split_inline_think_content(message.get('content'), '<think>', '</think>')
+            if reasoning is None:
                 continue
-            reasoning_content, _, rest = content.partition('</think>')
-            message['reasoning_content'] = reasoning_content[len('<think>'):].strip()
-            message['content'] = rest.lstrip('\n')
+            message['reasoning_content'] = reasoning.strip()
+            message['content'] = rest
         return super()._jinja_encode(inputs)
 
 

@@ -1434,8 +1434,15 @@ def _run_qwen3_5_gated_delta_net_sequence_parallel_forward(
     causal_conv1d_fn, selected_chunk_gated_delta_rule = _get_linear_attention_kernels(mod, cu_seqlens)
 
     if cache_params is not None:
-        cache_params.conv_states[mod.layer_idx] = F.pad(
-            mixed_qkv.transpose(1, 2).contiguous(), (mod.conv_kernel_size - mixed_qkv.shape[1], 0))
+        if hasattr(cache_params, 'conv_states'):
+            cache_params.conv_states[mod.layer_idx] = F.pad(
+                mixed_qkv.transpose(1, 2).contiguous(), (mod.conv_kernel_size - mixed_qkv.shape[1], 0))
+        elif hasattr(cache_params, 'update_conv_state'):
+            cache_params.update_conv_state(
+                mixed_qkv.transpose(1, 2).contiguous(),
+                mod.layer_idx,
+                state_idx=0,
+                conv_kernel_size=mod.conv_kernel_size)
     mixed_qkv = _run_qwen3_5_causal_conv1d(mixed_qkv, conv_weight, conv_bias, mod.activation, cu_seqlens,
                                            causal_conv1d_fn)
     if mixed_qkv.dim() == 2:
@@ -1472,7 +1479,10 @@ def _run_qwen3_5_gated_delta_net_sequence_parallel_forward(
     core_attn_out, last_recurrent_state = selected_chunk_gated_delta_rule(query, key, value, **chunk_kwargs)
 
     if cache_params is not None:
-        cache_params.recurrent_states[mod.layer_idx] = last_recurrent_state
+        if hasattr(cache_params, 'update_recurrent_state'):
+            cache_params.update_recurrent_state(last_recurrent_state, mod.layer_idx)
+        elif hasattr(cache_params, 'recurrent_states'):
+            cache_params.recurrent_states[mod.layer_idx] = last_recurrent_state
 
     if sp_enabled:
         core_attn_out = head_to_seq_shard(core_attn_out)
@@ -1648,15 +1658,19 @@ def _patch_qwen3_5_linear_attention_sequence_parallel() -> None:
             attention_mask: Optional[torch.Tensor] = None,
             **kwargs,
         ):
+            effective_cache = kwargs.pop('cache', None) if cache_params is None else cache_params
             # A single sequence can carry degenerate varlen metadata [0, seq_len]. It does not need the Swift
             # padding-free kernels, which may be unavailable on platforms where the Transformers path still works.
             cu_seqlens = kwargs.get('cu_seq_lens_q')
             if not sequence_parallel.enabled() and not _has_multiple_sequences(cu_seqlens):
-                kwargs = {}
-                if 'cache_position' in parameters:
-                    kwargs['cache_position'] = cache_position
+                fwd_kwargs = dict(kwargs)
+                if 'cache_position' in parameters and cache_position is not None:
+                    fwd_kwargs['cache_position'] = cache_position
+                if 'cache' in parameters:
+                    return origin_forward(
+                        mod, hidden_states, cache=effective_cache, attention_mask=attention_mask, **fwd_kwargs)
                 return origin_forward(
-                    mod, hidden_states, cache_params=cache_params, attention_mask=attention_mask, **kwargs)
+                    mod, hidden_states, cache_params=effective_cache, attention_mask=attention_mask, **fwd_kwargs)
 
             if int(sequence_parallel.rp_world_size or 1) > 1:
                 requested_sp_size = int(sequence_parallel.world_size or 1)
@@ -1672,7 +1686,7 @@ def _patch_qwen3_5_linear_attention_sequence_parallel() -> None:
             return _run_qwen3_5_gated_delta_net_sequence_parallel_forward(
                 mod,
                 hidden_states,
-                cache_params=cache_params,
+                cache_params=effective_cache,
                 cache_position=cache_position,
                 attention_mask=attention_mask,
                 **kwargs,
@@ -2071,6 +2085,66 @@ def _pin_qwen4_exp_ple_ngram_on_host(model: PreTrainedModel) -> None:
         logger.info('NGRAM_EMBEDDING_CPU_OFFLOAD is disabled: the PLE n-gram table stays on the accelerator.')
 
 
+def _run_qwen4_exp_packed_dilated_conv1d(
+    x_btc: torch.Tensor,
+    weight_ck: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    dilation: int,
+    cu_seqlens: torch.Tensor,
+) -> torch.Tensor:
+    """Vectorized zero-bleed dilated causal depthwise conv1d across packed `cu_seqlens` segments."""
+    seq_len = x_btc.shape[1]
+    kernel_size = weight_ck.shape[-1]
+    cu = cu_seqlens.to(device=x_btc.device, dtype=torch.long)
+    tok_pos = torch.arange(seq_len, device=x_btc.device, dtype=torch.long)
+    seg_id = torch.searchsorted(cu[1:], tok_pos, right=True)
+    seg_start = cu.index_select(0, seg_id)
+
+    compute_dt = weight_ck.dtype
+    x_w = x_btc.to(compute_dt)
+    acc = torch.zeros_like(x_w)
+    for j in range(kernel_size):
+        shift = (kernel_size - 1 - j) * dilation
+        src_pos = (tok_pos - shift).clamp_min(0)
+        valid = ((tok_pos - shift) >= seg_start).to(compute_dt).view(1, seq_len, 1)
+        acc = acc + (x_w.index_select(1, src_pos) * valid) * weight_ck[:, j].view(1, 1, -1)
+    if bias is not None:
+        acc = acc + bias.to(compute_dt).view(1, 1, -1)
+    return F.silu(acc).to(x_btc.dtype)
+
+
+def _patch_qwen4_exp_ple_packed_short_conv() -> None:
+    """Prevent `Qwen4*TextPLELayer._short_conv` (`dilation=ngram_size`) from bleeding across packed sequences."""
+    class_specs = (
+        ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextPLELayer'),
+        ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextPLELayer'),
+    )
+    for module_name, class_name in class_specs:
+        try:
+            ple_cls = getattr(import_module(module_name), class_name)
+        except (ImportError, AttributeError):
+            continue
+        if getattr(ple_cls, '_ms_swift_packed_short_conv_patched', False):
+            continue
+
+        orig_short_conv = ple_cls._short_conv
+
+        def _packed_short_conv(self, hidden_states: torch.Tensor, cache=None, _orig=orig_short_conv, **kwargs):
+            cu_seqlens = (_get_qwen3_5_cu_seqlens_q() if sequence_parallel.enabled() else kwargs.get('cu_seq_lens_q'))
+            if cache is None and hidden_states.shape[0] == 1 and _has_multiple_sequences(cu_seqlens):
+                return _run_qwen4_exp_packed_dilated_conv1d(
+                    hidden_states,
+                    self.conv1d.weight.squeeze(1),
+                    self.conv1d.bias,
+                    self.conv1d.dilation[0],
+                    cu_seqlens,
+                )
+            return _orig(self, hidden_states, cache, **kwargs)
+
+        ple_cls._short_conv = _packed_short_conv
+        ple_cls._ms_swift_packed_short_conv_patched = True
+
+
 def _patch_qwen4_exp_qsa_indexer_no_grad() -> None:
     """QSA indexer is not trained by the causal-LM loss; avoid autograd on its Python-loop forward."""
     # Modular expansion gives each model type its own class, so patch every family member.
@@ -2176,6 +2250,9 @@ class Qwen4ExpLoader(Qwen3VLLoader):
 
         self.auto_model_cls = self.auto_model_cls or Qwen4ExpForConditionalGeneration
         _disable_cudnn_sdpa_for_head_dim_256(config)
+        _patch_qwen3_5_linear_attention_sequence_parallel()
+        _patch_qwen4_exp_ple_packed_short_conv()
+        _patch_qwen4_exp_qsa_indexer_no_grad()
         fsdp2 = (os.environ.get('ACCELERATE_USE_FSDP', '').lower() == 'true' and os.environ.get('FSDP_VERSION') == '2')
         if not fsdp2:
             ple_device_map = None
@@ -2196,9 +2273,11 @@ class Qwen4ExpLoader(Qwen3VLLoader):
 
             if ple_device_map is not None:
                 model_kwargs = dict(model_kwargs, device_map=ple_device_map)
-                _patch_qwen4_exp_qsa_indexer_no_grad()
             model = Qwen2VLLoader.get_model(self, model_dir, config, processor, model_kwargs)
             _patch_qwen4_exp_ple_input_ids(model)
+            if getattr(model, 'visual', None) is not None or getattr(getattr(model, 'model', None), 'visual',
+                                                                     None) is not None:
+                _register_qwen3_5_vision_kwargs_hook(model)
             if ple_device_map is not None:
                 # Dropping `hf_device_map` is load-bearing for full fine-tuning: Trainer then runs
                 # `model.to(device)` and moves the table back to the accelerator.
@@ -2213,13 +2292,14 @@ class Qwen4ExpLoader(Qwen3VLLoader):
         text_config = getattr(config, 'text_config', config)
         if len(getattr(text_config, 'ple_layer_ids', [])) > 1:
             raise ValueError('Qwen4Exp FSDP2 currently supports at most one PLE layer.')
-        _patch_qwen3_5_linear_attention_sequence_parallel()
-        _patch_qwen4_exp_qsa_indexer_no_grad()
 
         _patch_qwen4_exp_fsdp2_loading(self.auto_model_cls)
         # Keep the regular Transformers loading/initialization path on every rank.
         model = Qwen2VLLoader.get_model(self, model_dir, config, processor, model_kwargs)
         _patch_qwen4_exp_ple_input_ids(model)
+        if getattr(model, 'visual', None) is not None or getattr(getattr(model, 'model', None), 'visual',
+                                                                 None) is not None:
+            _register_qwen3_5_vision_kwargs_hook(model)
         _sync_qwen4_exp_ple_ngram_cache(model, model_dir)
         # The tuner decides which parameters are trainable after loading. Only
         # then can frozen PLE tables be excluded from FSDP without changing full FT.
